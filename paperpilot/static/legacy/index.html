@@ -1,0 +1,249 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="PaperPilot：英文论文速读工具。检索或上传 PDF，原文/译文对照阅读，结构化精读提取，多篇对比，每条结论可回查原文页码，导出 Markdown/DOCX。" />
+  <title>PaperPilot · 论文领航员</title>
+  <link rel="icon" type="image/svg+xml" href="/static/legacy/favicon.svg" />
+  <link rel="stylesheet" href="/static/legacy/styles.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/agent.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/projects.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/manuscript.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/tracking.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/assistant.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/submission.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/model.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/dossier.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/demo.css?v=9.0.0" />
+  <link rel="stylesheet" href="/static/legacy/theme.css?v=9.0.0" />
+</head>
+<body>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" fill="none">
+            <path d="M8 11.5 20 5l12 6.5v17L20 35 8 28.5v-17Z" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M8 11.5 20 18l12-6.5M20 18v17" stroke="currentColor" stroke-width="1.2" opacity=".65"/>
+            <circle cx="20" cy="18" r="2.6" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">PaperPilot</div>
+          <div class="brand-sub">英文论文速读 · 翻译对照 + 精读</div>
+        </div>
+      </div>
+
+      <div class="mode-row">
+        <span id="modeBadge" class="badge badge-soft">正在连接</span>
+        <span id="modeDetail" class="muted small">检查运行模式…</span>
+        <button type="button" id="modelSideBtn" class="link-btn">配置我的模型</button>
+      </div>
+
+      <form id="searchForm" class="search-card" autocomplete="off">
+        <label class="field-label" for="queryInput">你想研究什么？</label>
+        <textarea id="queryInput" rows="3" maxlength="300" placeholder="例如：存算一体里的低功耗 ADC 设计">存算一体 低功耗 ADC</textarea>
+        <div class="search-controls">
+          <select id="sourceSelect" aria-label="检索来源">
+            <option value="demo">内置演示语料</option>
+            <option value="auto">多源并发聚合</option>
+            <option value="arxiv">arXiv 在线</option>
+            <option value="crossref">Crossref 在线（摘要级）</option>
+            <option value="europepmc">Europe PMC（生命科学/预印本）</option>
+            <option value="doaj">DOAJ 开放获取期刊</option>
+            <option value="hal">HAL 开放获取</option>
+            <option value="upload">本地 PDF</option>
+          </select>
+          <select id="limitSelect" aria-label="结果数量">
+            <option value="5">5 篇</option>
+            <option value="8" selected>8 篇</option>
+            <option value="12">12 篇</option>
+          </select>
+          <button type="submit" id="searchBtn" class="btn btn-primary">检索</button>
+        </div>
+        <div class="search-extra">
+          <div class="search-extra-links">
+            <button type="button" id="planBtn" class="link-btn">检索计划</button>
+            <button type="button" id="sourcesBtn" class="link-btn">来源设置</button>
+            <button type="button" id="historyBtn" class="link-btn">检索记录</button>
+          </div>
+          <span class="muted small">先拆概念、再选来源</span>
+        </div>
+        <div id="planPanel" class="plan-panel" hidden></div>
+        <div class="chips" id="queryChips">
+          <button type="button" class="chip" data-query="存算一体 低功耗 ADC">存算一体 ADC</button>
+          <button type="button" class="chip" data-query="SAR 跳比较 相似性">SAR 跳比较</button>
+          <button type="button" class="chip" data-query="神经形态 CIM Top-K">神经形态 CIM</button>
+          <button type="button" class="chip" data-query="电荷域 CIM 开关电容">电荷域 CIM</button>
+        </div>
+      </form>
+
+      <div class="results-head">
+        <div>
+          <div class="eyebrow">检索结果</div>
+          <div id="resultMeta" class="muted small">准备检索…</div>
+        </div>
+        <label class="select-all">
+          <input type="checkbox" id="selectAll" />
+          <span>全选对比</span>
+        </label>
+      </div>
+      <div id="layerFilter" class="layer-filter"></div>
+      <div id="sourceNotice" class="source-notice" role="status" hidden></div>
+
+      <div id="resultsList" class="results-list" aria-live="polite">
+        <div class="skeleton-card"></div>
+        <div class="skeleton-card"></div>
+      </div>
+
+      <div class="sidebar-foot">
+        <div class="foot-line"><span class="dot"></span> 内置真实 arXiv 元数据</div>
+        <div class="foot-line"><span class="dot dot-pink"></span> 全文/摘要级抽取均有标注</div>
+        <div class="foot-line"><span class="dot dot-amber"></span> 未配置模型时自动进入规则模式</div>
+        <div class="foot-line"><span class="dot"></span> 研究库与笔记保存在当前实例</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="crumbs">
+          <span class="crumb-root">工作台</span>
+          <span class="crumb-sep">/</span>
+          <span id="crumb">论文速读</span>
+        </div>
+        <div class="top-actions">
+          <input type="file" id="pdfInput" accept="application/pdf" multiple hidden />
+          <button class="btn btn-model" id="modelBtn" type="button" title="选择常见大模型并填入自己的 API Key">
+            <span class="ml-dot" id="modelDot"></span>模型设置<span id="modelBtnState"></span>
+          </button>
+          <button class="btn btn-ghost" id="uploadBtn" type="button" title="支持一次选择多篇 PDF，最多 5 篇">上传 PDF</button>
+          <button class="btn btn-ghost" id="exportBtn" type="button">导出 Markdown</button>
+        </div>
+      </header>
+
+      <section id="modelCallout" class="model-callout hidden">
+        <span class="model-callout-text">当前没有配置大模型，PaperPilot 正在使用离线规则模式（翻译走公共接口、受额度限制）。填入你自己的 API Key 即可整篇翻译并增强精读提取。</span>
+        <button class="btn btn-primary btn-small" type="button" id="modelCalloutBtn">接入我的模型</button>
+      </section>
+
+      <section class="hero" id="hero">
+        <div class="hero-copy">
+          <div class="eyebrow">PaperPilot / 英文论文速读</div>
+          <h1>英文论文，读得快也查得回</h1>
+          <p>检索或上传 PDF → 原文/译文对照阅读 → 结构化精读（问题、方法、指标、局限）→ 多篇横向对比 → 导出笔记。每条结论都带章节与页码，能一键跳回原文核对。</p>
+          <div class="hero-stats">
+            <div><strong id="statPapers">5</strong><span>篇真实 arXiv 论文</span></div>
+            <div><strong id="statFull">2</strong><span>篇全文解析</span></div>
+            <div><strong id="statGaps">5</strong><span>步主线流程</span></div>
+            <div><strong id="statLibrary">0</strong><span>篇已收藏</span></div>
+          </div>
+        </div>
+        <div class="hero-panel start-panel" id="startPanel">
+          <div class="start-head">
+            <span class="eyebrow">开始读一篇</span>
+            <span class="start-mode" id="startMode">离线可用 · 无需密钥</span>
+          </div>
+          <div class="start-actions">
+            <button class="start-card start-primary" type="button" id="demoStartBtn">
+              <span class="start-kicker">① 一键看演示</span>
+              <strong>检索 → 翻译 → 精读 → 对比 → 导出</strong>
+              <span class="start-note">用内置演示语料跑一遍主线；不消耗任何模型额度</span>
+            </button>
+            <button class="start-card" type="button" id="demoOpenBtn">
+              <span class="start-kicker">② 看示例产出</span>
+              <strong>打开上一次演示项目</strong>
+              <span class="start-note">精读笔记 · 证据账本 · 原文回查</span>
+            </button>
+            <button class="start-card" type="button" id="demoModelBtn">
+              <span class="start-kicker">③ 接入我的模型</span>
+              <strong>用自己的 API Key 解锁增强</strong>
+              <span class="start-note">整篇翻译 / 精读增强；不填也能用</span>
+            </button>
+          </div>
+          <div class="start-topic">演示主题：面向存算一体的低功耗 ADC 设计</div>
+        </div>
+      </section>
+
+      <ol class="flow-steps" aria-label="主线流程">
+        <li><button type="button" data-flow="search"><strong>1</strong>检索 / 上传 PDF</button></li>
+        <li><button type="button" data-flow="translate"><strong>2</strong>翻译对照阅读</button></li>
+        <li><button type="button" data-flow="read"><strong>3</strong>精读提取</button></li>
+        <li><button type="button" data-flow="compare"><strong>4</strong>多篇对比</button></li>
+        <li><button type="button" data-flow="export"><strong>5</strong>导出笔记</button></li>
+      </ol>
+
+      <nav class="tabs" id="tabs" aria-label="工作区">
+        <button class="tab active" data-tab="translate" type="button">翻译对照</button>
+        <button class="tab" data-tab="read" type="button">精读</button>
+        <button class="tab" data-tab="compare" type="button">对比 <span class="tab-count" id="compareCount">0</span></button>
+      </nav>
+
+      <details class="advanced-tools" id="advancedTools">
+        <summary>高级工具<span class="muted small">引用 · 图谱 · 创新点 · 选题 · 写作 · 研究任务 · 研究项目 · 档案 · Copilot · 我的库 · 评测</span></summary>
+        <div class="advanced-tabs">
+          <button class="tab" data-tab="citations" type="button">引用</button>
+          <button class="tab" data-tab="graph" type="button">图谱</button>
+          <button class="tab" data-tab="innovate" type="button">创新点</button>
+          <button class="tab" data-tab="transform" type="button">成果</button>
+          <button class="tab" data-tab="gaps" type="button">研究空白</button>
+          <button class="tab" data-tab="topic" type="button">选题</button>
+          <button class="tab" data-tab="writing" type="button">写作</button>
+          <button class="tab" data-tab="ask" type="button">证据问答</button>
+          <button class="tab" data-tab="agent" type="button">研究任务</button>
+          <button class="tab" data-tab="projects" type="button">研究项目</button>
+          <button class="tab" data-tab="dossier" type="button">研究档案</button>
+          <button class="tab" data-tab="copilot" type="button">Copilot</button>
+          <button class="tab" data-tab="library" type="button">我的库 <span class="tab-count" id="libraryCount">0</span></button>
+          <button class="tab" data-tab="eval" type="button">评测</button>
+        </div>
+      </details>
+
+      <section id="panel" class="panel" aria-live="polite">
+        <div class="empty-state">
+          <div class="empty-orb"></div>
+          <h2>从左侧选择一篇论文</h2>
+          <p>或者在左侧检索一个方向、上传 PDF，点开任意一篇即可开始翻译对照阅读。</p>
+          <p class="muted small">第一次来？点「一键看演示」用演示语料跑一遍主线。</p>
+        </div>
+      </section>
+
+      <footer class="page-foot">
+        <span>PaperPilot 9.0.0 · 英文论文速读</span>
+        <span>主线：检索/上传 → 翻译对照 → 精读 → 对比 → 导出；其余功能在「高级工具」里。接入你自己的大模型，或保持离线规则模式。</span>
+      </footer>
+    </main>
+  </div>
+
+  <div id="demoTour" class="tour" hidden></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <h3 id="modalTitle">详情</h3>
+        <button class="icon-btn" type="button" data-close-modal aria-label="关闭">关闭</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/legacy/assistant.js?v=9.0.0"></script>
+  <script src="/static/legacy/projects.js?v=9.0.0"></script>
+  <script src="/static/legacy/manuscript.js?v=9.0.0"></script>
+  <script src="/static/legacy/submission.js?v=9.0.0"></script>
+  <script src="/static/legacy/tracking.js?v=9.0.0"></script>
+  <script src="/static/legacy/draft.js?v=9.0.0"></script>
+  <script src="/static/legacy/agent-live.js?v=9.0.0"></script>
+  <script src="/static/legacy/model.js?v=9.0.0"></script>
+  <script src="/static/legacy/dossier.js?v=9.0.0"></script>
+  <script src="/static/legacy/app.js?v=9.0.0"></script>
+  <script src="/static/legacy/demo.js?v=9.0.0"></script>
+</body>
+</html>
+

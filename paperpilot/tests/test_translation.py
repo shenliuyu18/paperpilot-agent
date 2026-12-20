@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -108,6 +110,140 @@ class TranslationServiceTests(unittest.TestCase):
                 public_fetch=quota_error,
             )
         self.assertIn("额度", str(ctx.exception))
+
+    def test_public_fetch_falls_back_in_edge_google_mymemory_order(self) -> None:
+        order: list[str] = []
+
+        def down(name: str):
+            def _fail(text: str, source_lang: str, target_lang: str) -> str:
+                order.append(name)
+                raise translation.ProviderUnavailable(f"{name} 不可用")
+            return _fail
+
+        def ok(text: str, source_lang: str, target_lang: str) -> str:
+            order.append("mymemory")
+            return "兜底译文"
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS", None)
+            with patch.object(translation, "_edge", side_effect=down("edge")), \
+                    patch.object(translation, "_google", side_effect=down("google")), \
+                    patch.object(translation, "_mymemory", side_effect=ok):
+                result = translation._public_fetch("Hello world.", "en", "zh-CN")
+        self.assertEqual(result, "兜底译文")
+        self.assertEqual(order, ["edge", "google", "mymemory"])
+
+    def test_public_providers_env_configures_order_and_subset(self) -> None:
+        with patch.dict(
+            os.environ, {"PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS": "mymemory"}
+        ):
+            self.assertEqual(translation._public_providers(), ["mymemory"])
+        with patch.dict(
+            os.environ, {"PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS": "google,edge"}
+        ):
+            self.assertEqual(translation._public_providers(), ["google", "edge"])
+        with patch.dict(
+            os.environ, {"PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS": "bogus"}
+        ):
+            self.assertEqual(
+                translation._public_providers(), ["edge", "google", "mymemory"]
+            )
+
+    def test_public_fetch_reports_all_channels_when_every_one_fails(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS", None)
+            with patch.object(
+                translation, "_edge",
+                side_effect=translation.ProviderUnavailable("Edge 挂了"),
+            ), patch.object(
+                translation, "_google",
+                side_effect=translation.ProviderUnavailable("Google 挂了"),
+            ), patch.object(
+                translation, "_mymemory",
+                side_effect=translation.ProviderUnavailable("MyMemory 额度用完"),
+            ):
+                with self.assertRaises(translation.ProviderUnavailable) as ctx:
+                    translation._public_fetch("Hello world.", "en", "zh-CN")
+        self.assertIn("Edge 挂了", str(ctx.exception))
+        self.assertIn("Google 挂了", str(ctx.exception))
+        self.assertIn("MyMemory 额度用完", str(ctx.exception))
+
+    def test_edge_channel_parses_payload_and_escapes_plain_text(self) -> None:
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return [
+                    {"translations": [{"text": "误差 &lt; 1% [[0]] 稳定。", "to": "zh-Hans"}]}
+                ]
+
+        with patch.object(
+            translation.requests, "post", return_value=FakeResponse()
+        ) as post:
+            result = translation._edge(
+                "The error is < 1% [[0]] and stable.", "en", "zh-CN"
+            )
+        self.assertEqual(result, "误差 < 1% [[0]] 稳定。")
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], translation.EDGE_TEXT_URL)
+        self.assertEqual(kwargs["params"]["to"], "zh-Hans")
+        self.assertEqual(
+            kwargs["json"], ["The error is &lt; 1% [[0]] and stable."]
+        )
+
+    def test_edge_legacy_refreshes_token_once_on_401(self) -> None:
+        def make_jwt(marker: str) -> str:
+            payload = base64.urlsafe_b64encode(
+                json.dumps({"exp": 9999999999, "m": marker}).encode()
+            ).decode().rstrip("=")
+            return f"header.{payload}.signature"
+
+        class FakeAuth:
+            status_code = 200
+
+            def __init__(self, token: str) -> None:
+                self.text = token
+
+        class FakePost:
+            def __init__(self, status_code: int) -> None:
+                self.status_code = status_code
+
+            def json(self):
+                return [{"translations": [{"text": "你好世界。", "to": "zh-Hans"}]}]
+
+        translation._reset_edge_token_cache()
+        try:
+            with patch.object(
+                translation.requests, "get",
+                side_effect=[FakeAuth(make_jwt("one")), FakeAuth(make_jwt("two"))],
+            ) as get, patch.object(
+                translation.requests, "post",
+                side_effect=[FakePost(401), FakePost(200)],
+            ) as post:
+                result = translation._edge_legacy(["Hello world."], "en", "zh-CN")
+                # Token is cached afterwards: no third auth fetch.
+                again = translation._edge_token()
+        finally:
+            translation._reset_edge_token_cache()
+        self.assertEqual(result, ["你好世界。"])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(post.call_count, 2)
+        first_auth = post.call_args_list[0].kwargs["headers"]["Authorization"]
+        second_auth = post.call_args_list[1].kwargs["headers"]["Authorization"]
+        self.assertNotEqual(first_auth, second_auth)
+        self.assertEqual(again, make_jwt("two"))
+
+    def test_google_channel_parses_segmented_payload(self) -> None:
+        class FakeResponse:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self):
+                return [[["我们提出", "We propose "], ["一种方法。", "a method."]], None, "en"]
+
+        with patch.object(translation.requests, "get", return_value=FakeResponse()):
+            result = translation._google("We propose a method.", "en", "zh-CN")
+        self.assertEqual(result, "我们提出一种方法。")
 
     def test_llm_translation_covers_full_section_and_marks_provider(self) -> None:
         def fake_llm(system: str, user: str) -> str:

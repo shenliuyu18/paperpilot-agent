@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import json
 import os
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -24,9 +27,29 @@ PROVIDER_LABELS = {
     "none": "无需翻译",
 }
 PUBLIC_PREVIEW_CHARS = int(os.getenv("PAPERPILOT_TRANSLATE_PUBLIC_MAX", "7000"))
-PUBLIC_CHUNK_CHARS = 400
+PUBLIC_CHUNK_CHARS = 1200
 LLM_CHUNK_CHARS = 1800
 PUBLIC_URL = "https://api.mymemory.translated.net/get"
+GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
+# Microsoft Edge built-in translation. The old free-token endpoint
+# (edge.microsoft.com/translate/auth) was removed upstream and now answers
+# 404; Edge now calls the unauthenticated translatetext endpoint below.
+# The legacy token + Cognitive endpoint path is kept as a second leg in
+# case it comes back or works in some region.
+EDGE_TEXT_URL = "https://edge.microsoft.com/translate/translatetext"
+EDGE_AUTH_URL = "https://edge.microsoft.com/translate/auth"
+EDGE_TRANSLATE_URL = "https://api-edge.cognitive.microsofttranslator.com/translate"
+EDGE_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+)
+# Edge accepts a JSON array of segments per request; keep each segment and
+# each request comfortably below the service limits.
+EDGE_CHUNK_CHARS = 2000
+EDGE_BATCH_MAX_ITEMS = 10
+EDGE_BATCH_MAX_CHARS = 8000
+# MyMemory rejects long queries, so its fallback path re-splits chunks.
+MYMEMORY_CHUNK_CHARS = 400
 
 _PROTECT_RE = re.compile(
     r"https?://[^\s<>\"']+"
@@ -278,6 +301,258 @@ def _mymemory(text: str, source_lang: str, target_lang: str) -> str:
     return translated
 
 
+def _google(text: str, source_lang: str, target_lang: str) -> str:
+    """Keyless Google Translate endpoint (the one translate.google.com uses).
+
+    No daily character quota like MyMemory's anonymous tier, which a single
+    7000-char section can exhaust. Unofficial, so it is only one leg of the
+    public chain and can be dropped via PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS.
+    """
+    try:
+        response = requests.get(
+            GOOGLE_URL,
+            params={
+                "client": "gtx",
+                "sl": source_lang,
+                "tl": target_lang,
+                "dt": "t",
+                "q": text,
+            },
+            timeout=(5, 20),
+            headers={"User-Agent": f"PaperPilot/{config.APP_VERSION}"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:
+        raise ProviderUnavailable(f"Google 公共翻译不可用：{exc}") from exc
+    segments = payload[0] if isinstance(payload, list) and payload else None
+    if not isinstance(segments, list):
+        raise ProviderUnavailable("Google 公共翻译返回异常：没有返回译文")
+    translated = "".join(
+        segment[0]
+        for segment in segments
+        if isinstance(segment, list) and segment and isinstance(segment[0], str)
+    ).strip()
+    if not translated:
+        raise ProviderUnavailable("Google 公共翻译返回异常：没有返回译文")
+    return translated
+
+
+_EDGE_TOKEN: str | None = None
+_EDGE_TOKEN_EXPIRES_AT = 0.0  # time.monotonic() deadline
+_EDGE_TOKEN_LOCK = threading.Lock()
+
+
+def _edge_lang(code: str) -> str:
+    return "zh-Hans" if (code or "").lower().startswith("zh") else code
+
+
+def _reset_edge_token_cache() -> None:
+    global _EDGE_TOKEN, _EDGE_TOKEN_EXPIRES_AT
+    with _EDGE_TOKEN_LOCK:
+        _EDGE_TOKEN = None
+        _EDGE_TOKEN_EXPIRES_AT = 0.0
+
+
+def _edge_token(force_refresh: bool = False) -> str:
+    """Fetch (and cache) the legacy Edge free-translation JWT.
+
+    The token lives about 10 minutes; its ``exp`` claim drives the cache
+    deadline with a 60-second safety buffer.
+    """
+    global _EDGE_TOKEN, _EDGE_TOKEN_EXPIRES_AT
+    with _EDGE_TOKEN_LOCK:
+        if not force_refresh and _EDGE_TOKEN and time.monotonic() < _EDGE_TOKEN_EXPIRES_AT:
+            return _EDGE_TOKEN
+        try:
+            response = requests.get(
+                EDGE_AUTH_URL,
+                timeout=(5, 15),
+                headers={"User-Agent": EDGE_USER_AGENT},
+            )
+        except Exception as exc:
+            raise ProviderUnavailable(f"Edge 翻译鉴权不可用：{exc}") from exc
+        if response.status_code != 200:
+            raise ProviderUnavailable(
+                f"Edge 翻译鉴权失败：HTTP {response.status_code}"
+            )
+        token = (response.text or "").strip().strip('"')
+        if not token:
+            raise ProviderUnavailable("Edge 翻译鉴权失败：没有返回 token")
+        ttl = 480.0
+        try:
+            payload_segment = token.split(".")[1]
+            payload_segment += "=" * (-len(payload_segment) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload_segment))
+            ttl = max(0.0, float(claims["exp"]) - time.time() - 60)
+        except Exception:
+            pass
+        _EDGE_TOKEN = token
+        _EDGE_TOKEN_EXPIRES_AT = time.monotonic() + ttl
+        return token
+
+
+def _parse_edge_payload(payload, expected: int) -> list[str]:
+    if not isinstance(payload, list) or len(payload) != expected:
+        raise ProviderUnavailable("Edge 公共翻译返回异常：段落数量不匹配")
+    results: list[str] = []
+    for item in payload:
+        translations = item.get("translations") if isinstance(item, dict) else None
+        text = ""
+        if isinstance(translations, list) and translations:
+            first = translations[0]
+            if isinstance(first, dict):
+                text = first.get("text") or ""
+        if not isinstance(text, str) or not text.strip():
+            raise ProviderUnavailable("Edge 公共翻译返回异常：没有返回译文")
+        results.append(html.unescape(text).strip())
+    return results
+
+
+def _edge_translatetext(pieces: list[str], source_lang: str, target_lang: str) -> list[str]:
+    """Current Edge built-in translation endpoint; no auth required.
+
+    The endpoint always runs a tag aligner, so plain text is HTML-escaped
+    on the way in and entity-decoded on the way out; ``[[n]]`` shield
+    placeholders pass through untouched.
+    """
+    try:
+        response = requests.post(
+            EDGE_TEXT_URL,
+            params={
+                "from": _edge_lang(source_lang),
+                "to": _edge_lang(target_lang),
+                "isEnterpriseClient": "false",
+            },
+            json=[html.escape(piece, quote=False) for piece in pieces],
+            timeout=(5, 30),
+            headers={
+                "User-Agent": EDGE_USER_AGENT,
+                "Content-Type": "application/json",
+            },
+        )
+    except Exception as exc:
+        raise ProviderUnavailable(f"Edge 公共翻译不可用：{exc}") from exc
+    if response.status_code != 200:
+        raise ProviderUnavailable(f"Edge 公共翻译返回异常：HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise ProviderUnavailable("Edge 公共翻译返回异常：响应不是 JSON") from exc
+    return _parse_edge_payload(payload, len(pieces))
+
+
+def _edge_legacy(pieces: list[str], source_lang: str, target_lang: str) -> list[str]:
+    """Legacy Edge path: free JWT from /translate/auth + Cognitive endpoint.
+
+    Kept as a second leg; a 401 (expired token) refreshes the token and
+    retries exactly once.
+    """
+    for attempt in range(2):
+        token = _edge_token(force_refresh=attempt > 0)
+        try:
+            response = requests.post(
+                EDGE_TRANSLATE_URL,
+                params={
+                    "api-version": "3.0",
+                    "from": _edge_lang(source_lang),
+                    "to": _edge_lang(target_lang),
+                },
+                json=[{"Text": html.escape(piece, quote=False)} for piece in pieces],
+                timeout=(5, 30),
+                headers={
+                    "User-Agent": EDGE_USER_AGENT,
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+        except Exception as exc:
+            raise ProviderUnavailable(f"Edge 公共翻译不可用：{exc}") from exc
+        if response.status_code == 401 and attempt == 0:
+            continue
+        if response.status_code != 200:
+            raise ProviderUnavailable(
+                f"Edge 公共翻译返回异常：HTTP {response.status_code}"
+            )
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise ProviderUnavailable("Edge 公共翻译返回异常：响应不是 JSON") from exc
+        return _parse_edge_payload(payload, len(pieces))
+    raise ProviderUnavailable("Edge 公共翻译返回异常：HTTP 401")
+
+
+def _edge(text: str, source_lang: str, target_lang: str) -> str:
+    """Microsoft Edge built-in translation (keyless, no daily char quota).
+
+    Reachable from mainland China networks where Google often is not, so
+    it leads the public chain.
+    """
+    limit = 800 if source_lang == "zh" else EDGE_CHUNK_CHARS
+    pieces = split_text(text, limit)
+    if not pieces:
+        raise ProviderUnavailable("Edge 公共翻译返回异常：没有可翻译文本")
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for piece in pieces:
+        if current and (
+            len(current) >= EDGE_BATCH_MAX_ITEMS
+            or current_chars + len(piece) > EDGE_BATCH_MAX_CHARS
+        ):
+            batches.append(current)
+            current, current_chars = [], 0
+        current.append(piece)
+        current_chars += len(piece)
+    if current:
+        batches.append(current)
+    translated: list[str] = []
+    for batch in batches:
+        try:
+            translated.extend(_edge_translatetext(batch, source_lang, target_lang))
+        except ProviderUnavailable as first_exc:
+            try:
+                translated.extend(_edge_legacy(batch, source_lang, target_lang))
+            except ProviderUnavailable as second_exc:
+                raise ProviderUnavailable(
+                    f"{first_exc}；旧版 token 通道亦不可用（{second_exc}）"
+                ) from second_exc
+    return " ".join(translated).strip()
+
+
+def _public_providers() -> list[str]:
+    raw = (
+        os.getenv("PAPERPILOT_TRANSLATE_PUBLIC_PROVIDERS") or "edge,google,mymemory"
+    ).strip()
+    providers = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    return [item for item in providers if item in {"edge", "google", "mymemory"}] or [
+        "edge",
+        "google",
+        "mymemory",
+    ]
+
+
+def _public_fetch(text: str, source_lang: str, target_lang: str) -> str:
+    """Try each public channel in order; only fail when every channel fails."""
+    errors: list[str] = []
+    for provider in _public_providers():
+        try:
+            if provider == "edge":
+                return _edge(text, source_lang, target_lang)
+            if provider == "google":
+                return _google(text, source_lang, target_lang)
+            limit = 260 if source_lang == "zh" else MYMEMORY_CHUNK_CHARS
+            return " ".join(
+                _mymemory(chunk, source_lang, target_lang)
+                for chunk in split_text(text, limit)
+            ).strip()
+        except ProviderUnavailable as exc:
+            errors.append(str(exc))
+    raise ProviderUnavailable(
+        "公共翻译接口均不可用（" + "；".join(errors) + "）。可配置模型后继续全文翻译。"
+    )
+
+
 def _resolved_provider(provider: str, llm_call) -> str:
     if provider == "auto":
         return "llm" if (config.LLM_ENABLED or llm_call is not None) else "public"
@@ -324,7 +599,7 @@ def _translate_public(
             "note": "原文已经是目标语言，未调用翻译。",
         }
     shielded, tokens = shield_text(preview)
-    limit = 260 if source_lang == "zh" else PUBLIC_CHUNK_CHARS
+    limit = 600 if source_lang == "zh" else PUBLIC_CHUNK_CHARS
     chunks = split_text(shielded, limit)
     translated_chunks = []
     source_chunks = []
@@ -338,7 +613,7 @@ def _translate_public(
     restored_chunk_translations = [
         restore_text(chunk, tokens)[0] for chunk in translated_chunks
     ]
-    note = "公共翻译接口按额度翻译"
+    note = "公共翻译接口翻译（Edge / Google / MyMemory 自动切换）"
     if truncated:
         note += f"，单节最多 {max_chars} 字符；超出部分未翻译"
     if missing:
@@ -507,7 +782,7 @@ def translate_section(
         result = _translate_public(
             source,
             target,
-            public_fetch or _mymemory,
+            public_fetch or _public_fetch,
             max_chars,
         )
     else:
@@ -584,7 +859,7 @@ def provider_status() -> dict:
             "label": PROVIDER_LABELS["public"],
             "full": False,
             "preview_chars": public_max,
-            "note": f"无需密钥，按节调用公共翻译接口；单节最多 {public_max} 字符，受公共接口每日额度限制。额度耗尽时请稍后再试或配置模型。",
+            "note": f"无需密钥，按节调用公共翻译接口（Edge 优先、Google 次之、MyMemory 兜底，自动切换）；单节最多 {public_max} 字符。公共通道都不可用时请稍后再试或配置模型。",
         },
         "targets": [{"id": key, "label": value["label"]} for key, value in TARGETS.items()],
     }
@@ -675,7 +950,7 @@ def paper_payload(
         "total_source_chars": total_source,
         "total_translated_chars": total_translated,
         "note": (
-            "无密钥时使用公共接口逐节翻译，受每日额度限制；配置模型可稳定完成全文翻译。"
+            "无密钥时使用公共接口逐节翻译（三通道自动切换）；配置模型可稳定完成全文翻译。"
             if not config.LLM_ENABLED
             else "模型翻译会保留公式、引用与数字；请对照原文核对术语。"
         ),

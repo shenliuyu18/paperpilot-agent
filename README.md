@@ -143,4 +143,4 @@ paperpilot-agent/
 
 ## 许可证
 
-本仓库暂未提供 `LICENSE` 文件、未声明开源许可证；在许可证补齐之前，默认保留所有权利，使用或分发前请先联系作者确认。
+本项目以 [MIT 许可证](LICENSE) 开源。Copyright (c) 2026 shenliuyu18。
